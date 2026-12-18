@@ -570,7 +570,9 @@
       ],
       "optional": [
         "spacing",
-        "content_padding"
+        "content_padding",
+        "on_start_reached",
+        "on_end_reached"
       ]
     },
     "variant_host": {
@@ -1496,6 +1498,17 @@
       "line-start",
       "block"
     ],
+    "toolbar.bar": [
+      "top",
+      "bottom"
+    ],
+    "toolbar.context": [
+      "heading",
+      "list",
+      "outline",
+      "table",
+      "selection"
+    ],
     "button.size": [
       "xsmall",
       "small",
@@ -1761,7 +1774,9 @@
       "on_trigger",
       "on_search",
       "on_action",
-      "header_action"
+      "header_action",
+      "on_start_reached",
+      "on_end_reached"
     ],
     "descriptor_fields": [
       "action",
@@ -2776,6 +2791,40 @@
         ],
         "optional": []
       }
+    },
+    "surface.patch": {
+      "sender": "emacs",
+      "class": "request",
+      "states": [
+        "SYNCING",
+        "READY"
+      ],
+      "capability": "core",
+      "params": {
+        "required": [
+          "surface",
+          "revision",
+          "base_revision",
+          "replacements"
+        ],
+        "optional": []
+      },
+      "result": {
+        "required": [
+          "status",
+          "revision",
+          "present"
+        ],
+        "optional": []
+      },
+      "result_status": [
+        "applied",
+        "stale"
+      ],
+      "errors": [
+        1201,
+        -32602
+      ]
     }
   },
   "error_codes": {
@@ -3005,6 +3054,9 @@
     "intent.start",
     "app.launch",
     "apps.list",
+    "usage.stats",
+    "calendar.events",
+    "health.steps",
     "shortcut.pin",
     "shortcuts.set",
     "vibrate",
@@ -3023,6 +3075,9 @@
   "trigger_caps_excluded": [
     "settings.open",
     "apps.list",
+    "usage.stats",
+    "calendar.events",
+    "health.steps",
     "clipboard.read",
     "shortcut.pin",
     "shortcuts.set",
@@ -3101,12 +3156,37 @@
       "promote",
       "demote",
       "move-up",
-      "move-down"
+      "move-down",
+      "heading",
+      "todo",
+      "heading-1",
+      "heading-2",
+      "heading-3",
+      "heading-4",
+      "heading-5",
+      "heading-6",
+      "todo-1",
+      "todo-2",
+      "todo-3",
+      "todo-4",
+      "todo-5",
+      "todo-6"
     ],
     "placements": [
       "cursor",
       "line-start",
       "block"
+    ],
+    "bars": [
+      "top",
+      "bottom"
+    ],
+    "contexts": [
+      "heading",
+      "list",
+      "outline",
+      "table",
+      "selection"
     ],
     "snippet_placeholders": [
       "${selection}",
@@ -3191,7 +3271,8 @@
     "data.template",
     "data.insert",
     "data.visible",
-    "menu.submenu"
+    "menu.submenu",
+    "surface.patch"
   ],
   "candidate_schema": {
     "required": [
@@ -3554,5 +3635,19 @@
     "font_weight",
     "italic",
     "underline"
-  ]
+  ],
+  "surface_patch_schema": {
+    "feature": "surface.patch",
+    "targets": [
+      "app"
+    ],
+    "max_replacements": 1000,
+    "replacement": {
+      "required": [
+        "id",
+        "node"
+      ],
+      "optional": []
+    }
+  }
 }

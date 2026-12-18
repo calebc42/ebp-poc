@@ -1670,7 +1670,9 @@ advertised node type to a distinct array of supported node-specific members,
 including every required member for that type. `surface` lists the supported
 members of the applicable Section 13.4 wrapper, including its required
 members. An omitted `members` preserves the whole-schema support implied by
-earlier protocol-3 profiles. When it is present, Emacs MUST omit every known
+earlier protocol-3 profiles, except `lazy_column.on_start_reached` and
+`lazy_column.on_end_reached`, which require explicit advertisement in
+`members.nodes.lazy_column` (Section 17.3). When it is present, Emacs MUST omit every known
 member absent from the corresponding list, and the Companion MUST reject an
 authored absent member with `1201 content-invalid`; it MUST NOT silently erase
 that member. Advertising `semantics` in `universal` with an empty `semantics`
@@ -1779,6 +1781,7 @@ means `READY`.
 | `surface.remove` | Emacs | request | S, R | core for reported surfaces | 13 |
 | `surface.release` | Emacs | request | R | core | 13.1 |
 | `surface.data` | Emacs | request | S, R | `data.model` | 13.8 |
+| `surface.patch` | Emacs | request | S, R | core; app feature `surface.patch` | 13.9 |
 | `queue.replay` | Emacs | request | S, R | core | 15 |
 | `event.action` | Companion | request | S, R | core | 14–15 |
 | `state.changed` | Companion | notification | R | core | 14 |
@@ -2497,6 +2500,47 @@ documents MUST NOT carry it. Predicates count toward
 > formats, filters or transforms data, so the W2 ruling and Section 23.2
 > stand; `slop-docs/JSON-RENDER-harvest.md` §6 records why json-render's
 > `$cond`, `$or`, truthiness and expression-valued operands were not taken.
+
+### 13.9 Identified section replacement (`surface.patch`)
+
+Amendment #211. An app profile MAY advertise `surface.patch`. Only then MAY
+Emacs send this request, and only for an `app:*` surface. Without advertisement
+the Companion MUST answer method-not-found and Emacs MUST send `surface.update`.
+This operation replaces authored Nodes by document-unique `id`; it does not
+change application state, interpret action arguments, or relax snapshot limits.
+
+Params are exactly `surface`, `revision`, `base_revision`, and `replacements`.
+Both revisions have the Section 13.2 integer domain. `replacements` is an array
+of 1 through 1,000 objects, each containing exactly `id` (Section 4.4 identifier)
+and `node` (a Node whose `id` equals that identifier). IDs MUST be distinct and
+name existing authored Nodes in the base snapshot. Targets MUST NOT overlap:
+an ancestor and its descendant cannot both be replaced in one request.
+Application data (`args`, `meta`, `value`, `bind`, `semantics`) and action
+descriptors are opaque, and template bodies are not addressable sections.
+Matching an object resembling a Node inside those values is forbidden.
+
+The target MUST have a present snapshot. At or below its revision floor the
+result is `stale`, with the current `revision` and `present`, without applying
+replacements. Otherwise `base_revision` MUST equal its accepted revision;
+a mismatch is `1201 content-invalid` at `base_revision`. An invalid or absent
+target, duplicate/overlapping target, or malformed replacement is likewise
+content-invalid. Nothing, including the revision floor, changes on failure.
+The sender SHOULD recover a failed patch with a fresh complete snapshot.
+
+All replacements resolve against the same base. The resulting complete authored
+snapshot is materialized and admitted by exactly the Section 13.2 rules,
+including negotiated profiles, aggregate bounds, identities, editor sessions,
+and Section 13.6 draft reconciliation. Its existing data document, stale spec,
+stale timeout, and current view are preserved. The request cannot reset inputs
+or navigate. In addition, the reconstructed `surface.update` JSON-RPC body,
+using this request's ID and preserved metadata, MUST fit `max_frame_bytes`;
+section replacements cannot accumulate an unrecoverable oversized snapshot.
+
+The complete result is persisted atomically with its new revision and only then
+acknowledged `applied`, using the same result and state-change barrier as
+`surface.update`. Persistence failure rolls back the whole mutation. Restart
+restores the complete accepted artifact; no patch log or patch replay is
+required. Reconnect may always use a complete snapshot.
 
 ## 14. Actions and input state
 
@@ -3529,7 +3573,7 @@ disconnected a Companion MAY render a cached image, or MUST otherwise render
 | `flow_row` | `children: Node[]` | `spacing`, `run_spacing`, `align`, `arrange`. Children wrap to later runs. |
 | `box` | `children: Node[]` | `alignment`, `on_tap`. Children stack in array order from back to front. |
 | `surface` | `children: Node[]` | `color`, `shape`, `elevation`. This node is a visual container and is distinct from a protocol Surface. |
-| `lazy_column` | `children: Node[]` | `spacing`, `content_padding`. The Companion MAY instantiate only visible children but MUST preserve array order. |
+| `lazy_column` | `children: Node[]` | `spacing`, `content_padding`, `on_start_reached: ActionDescriptor`, `on_end_reached: ActionDescriptor`. The Companion MAY instantiate only visible children but MUST preserve array order. |
 | `variant_host` | `id: identifier`, `value: identifier`, `variants: Variant[]` | Present the exact alternative whose `Variant.value` equals the host's current logical value. |
 | `spacer` | — | `width`, `height`, `weight` |
 | `divider` | — | `color`, `thickness` |
@@ -3539,6 +3583,29 @@ disconnected a Companion MAY render a cached image, or MUST otherwise render
 | `tabs` | `items: TabItem[]`, `children: Node[]` | `initial`, `scrollable`, `pager_only`, `on_change`, `id`. Arrays MUST have equal non-zero length. |
 | `tab_selector` | `items: TabItem[]`, `selected: integer`, `on_change: ActionDescriptor` | `scrollable`, `id`, `style`, `indicator`. A controlled tab strip which selects externally authored content and owns no child pages. |
 | `table` | `rows: TableRow[]` | `aligns`, `on_add_row`, `on_add_col`. Wide tables MAY scroll horizontally. |
+
+A `lazy_column` MAY carry `on_start_reached` and `on_end_reached` for bounded
+content continuation. Emacs MUST emit each hook only when it is explicitly
+advertised in `members.nodes.lazy_column`; an omitted `members` does not
+advertise these hooks. A Companion MUST reject an unadvertised hook with
+`1201 content-invalid`.
+
+The Companion MUST dispatch the relevant descriptor only when user scrolling
+attempts to move beyond the presented start or end. Initial layout,
+recomposition, and programmatic scroll restoration MUST NOT dispatch it.
+Each edge descriptor MUST dispatch at most once while its authored JSON value
+remains unchanged at the same presentation identity. Changing or removing that
+edge descriptor rearms that edge; unrelated surface updates MUST NOT rearm it.
+No value is injected. Normal authorization, staleness and offline policy apply.
+The Companion MUST preserve this dispatch state across presentation restoration;
+restoration itself MUST NOT dispatch. A later user scroll may dispatch an armed
+edge. Nested lists MUST NOT trigger an ancestor edge from a child's scroll.
+
+Replacement snapshots remain subject to all existing frame and aggregate
+limits. Compatible keyed rows retain presentation state under Section 16.1.
+Senders SHOULD also provide explicit continuation controls for accessibility
+and receivers without the hooks.
+
 
 A `Variant` is the closed object `{value: identifier, content: Node}`. A
 `variant_host` MUST contain two through eight variants; their values MUST be
@@ -4039,11 +4106,29 @@ A ToolbarItem MUST contain `label` or `icon` and exactly one operation:
 | `on_tap` | ActionDescriptor |
 | `menu` | Array of non-menu ToolbarItems |
 | `command` | Identifier registered in the Emacs editor-command allowlist |
-| `line` | One of `promote`, `demote`, `move-up`, `move-down` |
+| `line` | One of `promote`, `demote`, `move-up`, `move-down`, `heading`, `todo`, `heading-1`..`heading-6`, `todo-1`..`todo-6` |
 
-It MAY contain `placement` (`cursor`, `line-start`, or `block`) and
-`long_press`, which contains exactly one non-menu operation. A Companion MUST
-reject an item with zero or multiple primary operations.
+It MAY contain `placement` (`cursor`, `line-start`, or `block`), `bar` (`top`,
+the default, or `bottom`), `context` (`heading`, `list`, `outline`, `table`, or
+`selection`), and `long_press`, which contains exactly one operation (including
+a one-level `menu` of non-menu ToolbarItems; neither a `menu` item nor
+`long_press` MAY itself contain `long_press`). A Companion MUST reject an item
+with zero or multiple primary operations.
+
+`bar` partitions items between the toolbar rail above the editor (`top`, the
+default when omitted) and a second rail docked below the editor, immediately
+above the software keyboard when shown (`bottom`). An empty rail with no
+renderer-owned controls SHOULD be hidden.
+
+`context` is a Companion-local visibility predicate evaluated against the live
+text and selection at `selStart` (never crossing the wire): `heading` matches a
+line beginning with one or more `*` characters followed by a space; `list`
+matches a line whose first non-space character opens an unordered (`-`, `+`, or
+an indented `*`) or ordered (`N.` or `N)`) list item followed by a space; `outline` matches
+either `heading` or `list`; `table` matches a line whose first non-space
+character is `|`; and `selection` matches a non-collapsed selection
+(`selStart != selEnd`). An item without `context` is always shown; an item whose
+`context` does not match the current cursor/selection state is hidden.
 
 The finite snippet placeholders are:
 
@@ -4108,7 +4193,24 @@ whenever the first of the pair changed it.
 `move-up` exchanges the
 cursor's line with the line above it, keeping the cursor at the same column of
 that line, and MUST be a no-op on the first line; `move-down` exchanges it with
-the line below under the same rule and MUST be a no-op on the last line. An
+the line below under the same rule and MUST be a no-op on the last line.
+
+`heading`, `todo`, `heading-1` through `heading-6`, and `todo-1` through
+`todo-6` edit outline headings locally without duplicating leading stars. Let
+the *section depth* at the cursor be the leading `*` count of the cursor's line
+when it is a heading (`*` run at column 0 followed by a space), else of the
+nearest preceding heading line, else `1`. `heading` prefixes `<depth stars> ` on
+a non-heading line; on a heading line whose content after the stars and optional
+`TODO ` is blank it strips `TODO ` if present, and on a non-blank heading line
+it inserts a new `<depth stars> ` line immediately below and places the caret
+after the space. `todo` prefixes `<depth stars> TODO ` on a non-heading line,
+removes `TODO ` from a heading line that already begins `<stars> TODO `, and
+inserts `TODO ` immediately after `<stars> ` on any other heading line.
+`heading-N` (`N` in `1..6`) sets the cursor's line to `<N stars> `, replacing
+the leading `*` run on an existing heading (preserving any `TODO ` and title) or
+prefixing a non-heading line. `todo-N` (`N` in `1..6`) sets the cursor's line to
+`<N stars> TODO `, replacing the leading `*` run (and adding `TODO ` if absent)
+on an existing heading or prefixing a non-heading line. An
 unrecognized `line` value MUST be a no-op, never an error.
 
 ## 18. Optional presentation modules
@@ -5065,10 +5167,13 @@ MUST NOT answer the response with another response.
 
 | Capability | Args | Result | Requirements |
 |---|---|---|---|
-| `settings.open` | `{panel}` | `{}` | `panel` MUST appear in `device.settings_panels`. Standard names are `app-details`, `notifications`, `battery-optimization`, `accessibility`, `wireless`, `bluetooth`, `location`, `sound`, and `dnd`; the Companion MAY advertise a subset. |
+| `settings.open` | `{panel}` | `{}` | `panel` MUST appear in `device.settings_panels`. Standard names are `app-details`, `notifications`, `battery-optimization`, `accessibility`, `usage-access`, `health-connect`, `overlay`, `wireless`, `bluetooth`, `location`, `sound`, and `dnd`; the Companion MAY advertise a subset. |
 | `intent.start` | `{action, data?, package?, class_name?, mime?, extras?, mode?}` | `{}` | Android-specific and governed by the exact allowlist below. `mode` defaults to `activity`. |
 | `app.launch` | `{package}` | `{}` | Launch only a package in `device.launchable_packages`; Android-specific. |
 | `apps.list` | `{cursor?,limit?}` | `{apps:[{label,package}],next_cursor?}` | Page through packages visible and launchable to the Companion. |
+| `usage.stats` | `{start_ms,end_ms,limit?}` | `{total_ms,total_launches,apps:[{package,label,foreground_ms,launch_count}]}` | Query aggregated foreground app usage and app-open counts over `[start_ms, end_ms]`; Android-specific, requires platform usage-access permission. |
+| `calendar.events` | `{start_ms,end_ms,limit?}` | `{events:[{event_id,title,calendar_id,calendar_name,begin_ms,end_ms,all_day,location?}]}` | Query calendar event instances overlapping `[start_ms, end_ms]`; Android-specific, requires platform calendar permission. |
+| `health.steps` | `{start_ms,end_ms}` | `{steps,sensor_steps,source}` | Query step count over `[start_ms, end_ms]` from Health Connect or the hardware step-counter sensor; Android-specific, requires activity-recognition or Health Connect permission. |
 | `shortcut.pin` | `{id,label,action,icon_png?,long_label?}` | `{updated:boolean}` | Request a pinned launcher shortcut. `action` is a remote ActionDescriptor. `icon_png` is base64 PNG whose decoded form MUST NOT exceed `max_shortcut_icon_bytes` and MUST be decoded safely. |
 | `shortcuts.set` | `{shortcuts: Shortcut[]}` | `{count}` | Atomically replace dynamic shortcuts. The array MUST NOT exceed `max_shortcuts`; the Companion MUST reject, not truncate, an over-limit set. |
 | `vibrate` | exactly one of `{ms}` or `{pattern}` | `{}` | `ms` is an integer `1..60000`. `pattern` contains `1..64` integers `0..60000`, alternates off/on durations beginning with off, and MUST total at most 60000 ms. |
@@ -5105,6 +5210,31 @@ every such entry in that page, not an arbitrary subset. `next_cursor` MUST be
 the final returned package when more entries remain and otherwise MUST be
 omitted. A package added or removed between calls MAY affect later pages, so a
 caller needing a coherent refresh SHOULD restart without a cursor.
+
+For `usage.stats`, `start_ms` and `end_ms` are non-negative epoch-millis
+integers with `start_ms < end_ms`; `limit` is an integer `1..100` and defaults
+to `25`. `total_ms` and each `foreground_ms` are non-negative integers
+representing foreground milliseconds within `[start_ms, end_ms]`,
+`total_launches` and each `launch_count` are non-negative integers representing
+foreground app-open transitions within `[start_ms, end_ms]`, and `apps`
+contains at most `limit` distinct-package entries with `foreground_ms > 0`
+sorted by descending `foreground_ms` and tie-broken by ascending case-sensitive
+Unicode code-point order of `package`. Each `label` MUST be non-empty and at
+most 1024 JCS-encoded bytes; each `package` MUST be non-empty and at most 512
+JCS-encoded bytes.
+
+For `calendar.events`, `start_ms` and `end_ms` are non-negative epoch-millis
+integers with `start_ms < end_ms`; `limit` is an integer `1..100` and defaults
+to `50`. `events` contains at most `limit` calendar event instances overlapping
+`[start_ms, end_ms]` sorted by ascending `begin_ms`, then ascending `end_ms`,
+then ascending `event_id`. Each `event_id`, `begin_ms`, and `end_ms` is a
+non-negative integer with `begin_ms <= end_ms`; `all_day` is a boolean; and
+`title`, `calendar_id`, `calendar_name`, and optional `location` are non-empty
+strings at most 1024 JCS-encoded bytes.
+
+For `health.steps`, `start_ms` and `end_ms` are non-negative epoch-millis
+integers with `start_ms < end_ms`. `steps` and `sensor_steps` are non-negative
+integers, and `source` is `"health_connect"`, `"sensor"`, or `"combined"`.
 
 For `clipboard.read`, the canonical encoded size of `text` under Section 4.5
 MUST NOT exceed `limits.max_field_bytes`. Oversized or non-scalar clipboard
@@ -5330,7 +5460,7 @@ unknown operation MUST reject the entire set.
 `device.trigger_caps` MUST contain only operations the Companion can execute
 unattended, in bounded time, whose catalog result is `{}`, and that do not
 require an interactive UI. It MUST NOT contain `settings.open`, `apps.list`,
-`clipboard.read`, `shortcut.pin`, `shortcuts.set`, or `trigger.fire`. A capability's normal
+`usage.stats`, `calendar.events`, `health.steps`, `clipboard.read`, `shortcut.pin`, `shortcuts.set`, or `trigger.fire`. A capability's normal
 permission and consent checks still apply at fire time. A runtime failure of
 one local entry MUST be recorded safely and MUST NOT stop later entries or
 cancel an already admitted remote event.
@@ -5725,6 +5855,7 @@ absent.
 | `editor.candidate_kind` | a Section 19.3 completion candidate carrying `kind` | omit the `kind` member from every candidate |
 | `action.open_surface` | a remote ActionDescriptor carrying `open_surface` (Section 14.1) | omit the `open_surface` member |
 | `data.template` | a node carrying `template` and `bind.children` (Section 13.8.5) | expand the template in Emacs and send literal `children` |
+| `surface.patch` | Section 13.9 identified section replacements, app targets only | send `surface.update` instead |
 | `data.insert` | a Section 13.8.4 DataOp whose `op` is `insert` | send a `set` of the containing array instead |
 | `data.visible` | a node carrying `visible_when` (Section 13.8.6) | evaluate the predicates in Emacs and omit every node whose conjunction fails |
 | `menu.submenu` | a `MenuItem` carrying `items` (Section 17.4) | give the row an `on_tap` in place of `items`, or omit the row |

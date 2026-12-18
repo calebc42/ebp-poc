@@ -527,7 +527,8 @@ ENUMS = contract.get("enums", {})
 # (amendment #192, §16.2.1): a downstream renderer's domain is not EBP's.
 NON_NODE_ENUM_DOMAINS = {
     "dialog.style", "notification.priority", "diagnostic.severity",
-    "toolbar.placement", "tab_item.icon_position", "theme.layout_direction",
+    "toolbar.placement", "toolbar.bar", "toolbar.context",
+    "tab_item.icon_position", "theme.layout_direction",
     "window.size_class", "locale.hour_cycle", "colors.polarity", "visible.op",
     "snackbar.result", "canvas.op", "swipe.presentation", "uri.scheme",
 }
@@ -889,6 +890,84 @@ def check_slider_values(node, path: str):
         problem(f"{path}: discrete slider must omit min and max")
     if "value" in node and not any(spec_equal(v, node["value"]) for v in values):
         problem(f"{path}.value: must equal a listed discrete value (SPEC 4.3)")
+
+
+TOOLBAR_SCHEMA = contract.get("toolbar", {})
+TOOLBAR_OPS = set(TOOLBAR_SCHEMA.get("ops", []))
+TOOLBAR_PLACEMENTS = set(TOOLBAR_SCHEMA.get("placements", []))
+TOOLBAR_BARS = set(TOOLBAR_SCHEMA.get("bars", []))
+TOOLBAR_CONTEXTS = set(TOOLBAR_SCHEMA.get("contexts", []))
+TOOLBAR_INPUT_RE = re.compile(r"\$\{input:")
+
+
+def check_toolbar(node: dict, path: str):
+    """SPEC 17.7: validate an editor's toolbar identifier or item array."""
+    toolbar = node.get("toolbar")
+    has_document = "document" in node
+    if isinstance(toolbar, str):
+        if not is_identifier(toolbar):
+            problem(f"{path}.toolbar: must be an identifier or item array")
+        return
+    if not isinstance(toolbar, list):
+        problem(f"{path}.toolbar: must be an identifier or item array")
+        return
+
+    def check_item(item, at: str, allow_menu: bool, allow_lp: bool,
+                   is_lp: bool = False):
+        if not isinstance(item, dict):
+            problem(f"{at}: must be a ToolbarItem object")
+            return
+        if not is_lp and "label" not in item and "icon" not in item:
+            problem(f"{at}: ToolbarItem needs label or icon")
+        ops = [op for op in TOOLBAR_OPS if op in item]
+        if len(ops) != 1:
+            problem(f"{at}: exactly one primary operation required")
+            return
+        op = ops[0]
+        if op == "menu" and not allow_menu:
+            problem(f"{at}.menu: menu items must carry non-menu operations")
+        if op == "menu":
+            sub = item.get("menu")
+            if not isinstance(sub, list):
+                problem(f"{at}.menu: must be an array of ToolbarItems")
+            else:
+                for j, child in enumerate(sub):
+                    check_item(child, f"{at}.menu[{j}]", False, False)
+        elif op == "command":
+            cmd = item.get("command")
+            if not is_identifier(cmd):
+                problem(f"{at}.command: must be an identifier")
+            if not has_document:
+                problem(f"{at}.command: command requires document")
+        elif op == "snippet":
+            snippet = item.get("snippet")
+            if not isinstance(snippet, str):
+                problem(f"{at}.snippet: must be a string")
+            else:
+                unescaped = snippet.replace("$${", "")
+                if len(TOOLBAR_INPUT_RE.findall(unescaped)) > 1:
+                    problem(f"{at}.snippet: at most one ${{input:...}} token")
+        elif op == "line":
+            if not isinstance(item.get("line"), str):
+                problem(f"{at}.line: must be a string")
+        elif op == "on_tap":
+            if not isinstance(item.get("on_tap"), dict):
+                problem(f"{at}.on_tap: must be an ActionDescriptor")
+        if "placement" in item and item["placement"] not in TOOLBAR_PLACEMENTS:
+            problem(f"{at}.placement: unknown placement `{item['placement']}`")
+        if "bar" in item and item["bar"] not in TOOLBAR_BARS:
+            problem(f"{at}.bar: unknown bar `{item['bar']}`")
+        if "context" in item and item["context"] not in TOOLBAR_CONTEXTS:
+            problem(f"{at}.context: unknown context `{item['context']}`")
+        if "long_press" in item:
+            if not allow_lp:
+                problem(f"{at}.long_press: long_press must not be nested")
+            else:
+                check_item(item["long_press"], f"{at}.long_press",
+                           True, False, is_lp=True)
+
+    for i, item in enumerate(toolbar):
+        check_item(item, f"{path}.toolbar[{i}]", True, True)
 
 
 def check_menu_items(node, path: str):
@@ -1486,6 +1565,8 @@ def _check_node(value, path: str, depth: int, ctx: NodeDocument,
                 check_slider_values(value, path)
             if t == "menu":
                 check_menu_items(value, path)
+            if t == "editor" and "toolbar" in value:
+                check_toolbar(value, path)
             for swipe_member, direction in (
                     ("swipe_start", "start"), ("swipe_end", "end")):
                 if swipe_member in value:
@@ -1717,6 +1798,57 @@ def check_colors_object(obj, path: str):
                 problem(f"{spath}.{role}: not a lowercase #rrggbb color")
 
 
+def apply_sections(spec, replacements):
+    """SPEC 13.9 immutable authored-node replacements; raises ValueError(path)."""
+    if not isinstance(replacements, list) or not 1 <= len(replacements) <= 1000:
+        raise ValueError("replacements")
+    targets = {}
+    for i, op in enumerate(replacements):
+        path = f"replacements[{i}]"
+        if not isinstance(op, dict) or set(op) != {"id", "node"}:
+            raise ValueError(path)
+        ident = op["id"]
+        if not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", ident):
+            raise ValueError(path + ".id")
+        node = op["node"]
+        if not isinstance(node, dict) or node.get("id") != ident or not isinstance(node.get("t"), str):
+            raise ValueError(path + ".node")
+        if ident in targets:
+            raise ValueError(path + ".id")
+        targets[ident] = node
+    found = set()
+    opaque = {"args", "meta", "value", "bind", "semantics", "template"} | set(contract["actions"]["hook_keys"])
+    def walk(value, ancestor=False):
+        if isinstance(value, list):
+            return [walk(v, ancestor) for v in value]
+        if not isinstance(value, dict):
+            return value
+        ident = value.get("id") if isinstance(value.get("t"), str) else None
+        target = isinstance(ident, str) and ident in targets
+        if target:
+            if ancestor or ident in found:
+                raise ValueError("replacements")
+            found.add(ident)
+        result = {k: v if k in opaque else walk(v, ancestor or target) for k, v in value.items()}
+        return targets[ident] if target else result
+    result = walk(spec)
+    if found != set(targets):
+        raise ValueError("replacements")
+    return result
+
+
+def check_sections_golden():
+    for n, line in enumerate(golden_lines("sections.golden")):
+        case = json.loads(line)
+        try:
+            got = apply_sections(case["spec"], case["replacements"])
+            if got != case["expect"].get("spec"):
+                problem(f"sections.golden {n}: unexpected successful result")
+        except ValueError as error:
+            if str(error) != case["expect"].get("reject"):
+                problem(f"sections.golden {n}: unexpected rejection {error}")
+
+
 def check_params(method: str, params, path: str):
     entry = METHODS[method]
     if not isinstance(params, dict):
@@ -1757,6 +1889,13 @@ def check_params(method: str, params, path: str):
     if method == "colors.changed":
         check_colors_object(params, path)
     # Structured members ride the node/action validators.
+    if method == "surface.patch":
+        try:
+            # The base lookup is session-dependent; this checks the operation grammar.
+            ops = params.get("replacements")
+            apply_sections({"t": "column", "children": [op.get("node") for op in ops if isinstance(op, dict)]}, ops)
+        except (ValueError, TypeError) as error:
+            problem(f"{path}: invalid section replacements: {error}")
     if method == "surface.data":
         check_data_ops(params, path)
     if method in ("surface.update", "dialog.show"):
@@ -3280,6 +3419,7 @@ def check_text_input_goldens() -> int:
 
 # ------------------------------------------------------------------- main ---
 def main() -> int:
+    check_sections_golden()
     check_contract()
     check_field_type_projection()
     check_spec_sync()
